@@ -10,7 +10,7 @@
  * Outputs a JSON bundle for AI analysis (Claude Code, etc.)
  */
 
-import { execSync, spawn } from 'child_process';
+import { execFileSync, execSync, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -692,10 +692,13 @@ export async function fetchTranscriptContent(url, config, toolPaths) {
     const subFormat = isYouTube ? 'json3' : 'vtt/best';
     const outputTemplate = path.join(tmpDir, '%(id)s.%(ext)s');
 
+    // The URL comes from a bookmarked tweet, so never pass it through a shell.
     try {
-      execSync(
-        `"${ytdlp}" --write-subs --write-auto-subs --sub-langs "en.*,-live_chat" --sub-format "${subFormat}" --skip-download --no-warnings -o "${outputTemplate}" "${url}"`,
-        { timeout: subtitleTimeout, stdio: 'pipe', encoding: 'utf8', shell: true }
+      execFileSync(
+        ytdlp,
+        ['--write-subs', '--write-auto-subs', '--sub-langs', 'en.*,-live_chat', '--sub-format', subFormat,
+          '--skip-download', '--no-warnings', '-o', outputTemplate, '--', url],
+        { timeout: subtitleTimeout, stdio: 'pipe', encoding: 'utf8' }
       );
     } catch {
       // yt-dlp may exit non-zero even when subtitle files were written
@@ -734,9 +737,10 @@ export async function fetchTranscriptContent(url, config, toolPaths) {
     const audioFile = path.join(tmpDir, 'audio.mp3');
 
     try {
-      execSync(
-        `"${ytdlp}" -x --audio-format mp3 --audio-quality 5 -o "${audioFile}" "${url}"`,
-        { timeout: audioTimeout, stdio: 'pipe', encoding: 'utf8', shell: true }
+      execFileSync(
+        ytdlp,
+        ['-x', '--audio-format', 'mp3', '--audio-quality', '5', '-o', audioFile, '--', url],
+        { timeout: audioTimeout, stdio: 'pipe', encoding: 'utf8' }
       );
     } catch (err) {
       console.log(`  Audio extraction failed: ${err.message?.split('\n')[0]}`);
@@ -750,9 +754,10 @@ export async function fetchTranscriptContent(url, config, toolPaths) {
 
     console.log(`  Transcribing with Whisper (model: ${whisperModel})...`);
     try {
-      execSync(
-        `"${whisper}" "${audioFile}" --model ${whisperModel} --output_format txt --output_dir "${tmpDir}"`,
-        { timeout: whisperTimeout, stdio: 'pipe', encoding: 'utf8', shell: true }
+      execFileSync(
+        whisper,
+        [audioFile, '--model', whisperModel, '--output_format', 'txt', '--output_dir', tmpDir],
+        { timeout: whisperTimeout, stdio: 'pipe', encoding: 'utf8' }
       );
     } catch (err) {
       console.log(`  Whisper transcription failed: ${err.message?.split('\n')[0]}`);
@@ -1036,7 +1041,10 @@ export async function fetchAndPrepareBookmarks(options = {}) {
               if (!fs.existsSync(transcriptsDir)) {
                 fs.mkdirSync(transcriptsDir, { recursive: true });
               }
-              const transcriptFile = path.join(transcriptsDir, `${bookmark.id}.txt`);
+              // A tweet can link to more than one video: {id}.txt, {id}-2.txt, ...
+              const saved = links.filter(l => l.content?.transcriptFile).length;
+              const suffix = saved > 0 ? `-${saved + 1}` : '';
+              const transcriptFile = path.join(transcriptsDir, `${bookmark.id}${suffix}.txt`);
               fs.writeFileSync(transcriptFile, transcriptResult.text);
               content = {
                 source: transcriptResult.source,

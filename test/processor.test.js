@@ -1,6 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -12,7 +13,8 @@ import {
   findWhisper,
   parseJson3Transcript,
   parseVttTranscript,
-  fetchTranscriptContent
+  fetchTranscriptContent,
+  fetchAndPrepareBookmarks
 } from '../src/processor.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -747,6 +749,103 @@ describe('fetchTranscriptContent', () => {
       undefined
     );
     assert.strictEqual(result, null);
+  });
+
+  test('passes the URL to yt-dlp as one argument, never through a shell', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smaug-transcript-test-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const argLog = path.join(dir, 'yt-dlp-args.jsonl');
+    const marker = path.join(dir, 'pwned');
+
+    // No captions on the subtitle pass; on the audio pass, write the -o file.
+    const ytdlp = path.join(dir, 'yt-dlp');
+    fs.writeFileSync(ytdlp, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argLog)}, JSON.stringify(args) + '\\n');
+if (args.includes('-x')) fs.writeFileSync(args[args.indexOf('-o') + 1], 'audio');
+`);
+    const whisper = path.join(dir, 'whisper');
+    fs.writeFileSync(whisper, `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+fs.writeFileSync(path.join(args[args.indexOf('--output_dir') + 1], 'audio.txt'), 'hello transcript');
+`);
+    fs.chmodSync(ytdlp, 0o755);
+    fs.chmodSync(whisper, 0o755);
+
+    const url = `https://www.youtube.com/watch?v=x&a=$(touch\${IFS}${marker})`;
+    const result = await fetchTranscriptContent(url, {}, { ytdlp, whisper });
+
+    assert.deepStrictEqual(result, { text: 'hello transcript', source: 'whisper' });
+    assert.strictEqual(fs.existsSync(marker), false, 'shell syntax in the URL ran');
+    const calls = fs.readFileSync(argLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.strictEqual(calls.length, 2);
+    for (const args of calls) {
+      assert.deepStrictEqual(args.slice(-2), ['--', url]);
+    }
+  });
+});
+
+describe('transcript files per link', () => {
+  test('a tweet with two videos gets two transcript files', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smaug-transcripts-test-'));
+    const realFetch = globalThis.fetch;
+    t.after(() => {
+      globalThis.fetch = realFetch;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    // t.co expansion is a HEAD fetch; map each short link to its own video.
+    const videos = {
+      'https://t.co/aaa': 'https://www.youtube.com/watch?v=first',
+      'https://t.co/bbb': 'https://www.youtube.com/watch?v=second'
+    };
+    globalThis.fetch = async (url) => ({ url: videos[url] || url, ok: true, status: 200, text: async () => '' });
+
+    const bird = path.join(dir, 'bird');
+    fs.writeFileSync(bird, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify([{
+  id: '5000000000000000001',
+  text: 'two talks https://t.co/aaa https://t.co/bbb',
+  author: { username: 'dana', name: 'Dana' },
+  createdAt: '2026-03-01T00:00:00Z'
+}]));
+`);
+    // Captions name the video they came from, so a mix-up is visible.
+    const ytdlp = path.join(dir, 'yt-dlp');
+    fs.writeFileSync(ytdlp, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const url = args[args.length - 1];
+const file = args[args.indexOf('-o') + 1].replace('%(id)s', 'v').replace('%(ext)s', 'en.vtt');
+fs.writeFileSync(file, 'WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\ncaptions for ' + url + '\\n');
+`);
+    fs.chmodSync(bird, 0o755);
+    fs.chmodSync(ytdlp, 0o755);
+
+    const stateDir = path.join(dir, '.state');
+    const configPath = path.join(dir, 'smaug.config.json');
+    fs.writeFileSync(configPath, JSON.stringify({
+      archiveFile: path.join(dir, 'bookmarks.md'),
+      pendingFile: path.join(stateDir, 'pending-bookmarks.json'),
+      stateFile: path.join(stateDir, 'bookmarks-state.json'),
+      birdPath: bird,
+      ytdlpPath: ytdlp,
+      whisperPath: path.join(dir, 'no-whisper'),
+      twitter: { authToken: 'token', ct0: 'token' }
+    }));
+
+    const result = await fetchAndPrepareBookmarks({ configPath, count: 1 });
+
+    const links = result.bookmarks[0].links;
+    assert.strictEqual(links.length, 2);
+    const files = links.map(l => l.content.transcriptFile);
+    assert.notStrictEqual(files[0], files[1]);
+    assert.strictEqual(path.basename(files[0]), '5000000000000000001.txt');
+    assert.match(fs.readFileSync(files[0], 'utf8'), /v=first/);
+    assert.match(fs.readFileSync(files[1], 'utf8'), /v=second/);
   });
 });
 
