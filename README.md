@@ -180,7 +180,7 @@ Example X article bookmark:
 
 ### Video & Podcast Transcription
 
-Smaug automatically extracts transcripts from YouTube videos, podcasts, and other video content using a tiered strategy:
+Smaug automatically extracts transcripts from YouTube videos and podcasts using a tiered strategy:
 
 1. **Captions (fast)**: yt-dlp downloads existing subtitles — no audio processing needed
 2. **Whisper (fallback)**: If no captions exist, yt-dlp extracts audio and Whisper transcribes it locally
@@ -202,7 +202,7 @@ sudo apt-get install ffmpeg   # Debian/Ubuntu
 # or: brew install ffmpeg     # macOS
 ```
 
-**Supported platforms:** YouTube (excellent), Vimeo (good), SoundCloud (audio only), direct video URLs. Spotify and Apple Podcasts are not supported by yt-dlp — these produce placeholder files.
+**Supported platforms:** YouTube. Links to Apple Podcasts, Spotify episodes, Overcast, Pocket Casts and Castro are tried too, and get a placeholder file when yt-dlp can't read them. Vimeo and Loom links aren't transcribed yet.
 
 **Configuration** (all optional, in `smaug.config.json`):
 
@@ -219,7 +219,7 @@ sudo apt-get install ffmpeg   # Debian/Ubuntu
 }
 ```
 
-**How transcripts are stored:** Full transcripts are written to `.state/transcripts/{tweet_id}.txt` — they never bloat the pending JSON, even for 6-hour podcasts. During processing, Claude reads only the first ~20K characters needed for summarization.
+**How transcripts are stored:** Full transcripts are written to `.state/transcripts/{tweet_id}.txt` (`{tweet_id}-2.txt` for a second video in the same tweet) — they never bloat the pending JSON, even for 6-hour podcasts. During processing, Claude reads only the first ~20K characters needed for summarization.
 
 Environment variables: `YTDLP_PATH`, `WHISPER_PATH`, `WHISPER_MODEL`.
 

@@ -784,6 +784,7 @@ fs.writeFileSync(path.join(args[args.indexOf('--output_dir') + 1], 'audio.txt'),
     assert.strictEqual(calls.length, 2);
     for (const args of calls) {
       assert.deepStrictEqual(args.slice(-2), ['--', url]);
+      assert.ok(args.includes('--no-playlist'));
     }
   });
 });
@@ -792,8 +793,15 @@ describe('transcript files per link', () => {
   test('a tweet with two videos gets two transcript files', async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smaug-transcripts-test-'));
     const realFetch = globalThis.fetch;
+    // These override the config file, and could point at the real tools.
+    const realEnv = { ...process.env };
+    for (const name of ['ARCHIVE_FILE', 'PENDING_FILE', 'STATE_FILE', 'BIRD_PATH', 'YTDLP_PATH',
+      'WHISPER_PATH', 'SOURCE', 'INCLUDE_MEDIA', 'AUTH_TOKEN', 'CT0']) {
+      delete process.env[name];
+    }
     t.after(() => {
       globalThis.fetch = realFetch;
+      Object.assign(process.env, realEnv);
       fs.rmSync(dir, { recursive: true, force: true });
     });
 

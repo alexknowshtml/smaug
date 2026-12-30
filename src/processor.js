@@ -697,7 +697,7 @@ export async function fetchTranscriptContent(url, config, toolPaths) {
       execFileSync(
         ytdlp,
         ['--write-subs', '--write-auto-subs', '--sub-langs', 'en.*,-live_chat', '--sub-format', subFormat,
-          '--skip-download', '--no-warnings', '-o', outputTemplate, '--', url],
+          '--skip-download', '--no-warnings', '--no-playlist', '-o', outputTemplate, '--', url],
         { timeout: subtitleTimeout, stdio: 'pipe', encoding: 'utf8' }
       );
     } catch {
@@ -739,7 +739,7 @@ export async function fetchTranscriptContent(url, config, toolPaths) {
     try {
       execFileSync(
         ytdlp,
-        ['-x', '--audio-format', 'mp3', '--audio-quality', '5', '-o', audioFile, '--', url],
+        ['-x', '--audio-format', 'mp3', '--audio-quality', '5', '--no-playlist', '-o', audioFile, '--', url],
         { timeout: audioTimeout, stdio: 'pipe', encoding: 'utf8' }
       );
     } catch (err) {
