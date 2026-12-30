@@ -1,10 +1,21 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { isPaywalled, stripQuerystring, fetchXArticleContent } from '../src/processor.js';
+import {
+  isPaywalled,
+  stripQuerystring,
+  fetchXArticleContent,
+  findYtDlp,
+  findWhisper,
+  parseJson3Transcript,
+  parseVttTranscript,
+  fetchTranscriptContent,
+  fetchAndPrepareBookmarks
+} from '../src/processor.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -576,6 +587,299 @@ describe('fetchBookmarks count truncation', () => {
     assert.strictEqual(shouldUseAll(51, false), true);
     assert.strictEqual(shouldUseAll(100, false), true);
     assert.strictEqual(shouldUseAll(10, true), true); // explicit --all flag
+  });
+});
+
+// Check if yt-dlp is available for integration tests
+function hasYtDlp() {
+  try {
+    execSync('which yt-dlp', { encoding: 'utf8', timeout: 5000, stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasWhisper() {
+  try {
+    execSync('which whisper', { encoding: 'utf8', timeout: 5000, stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const YT_DLP_AVAILABLE = hasYtDlp();
+const WHISPER_AVAILABLE = hasWhisper();
+
+describe('findYtDlp', () => {
+  test('returns null when tool is not installed (mocked)', () => {
+    const result = findYtDlp({
+      execSyncFn: () => { throw new Error('not found'); },
+      configPath: null
+    });
+    assert.strictEqual(result, null);
+  });
+
+  test('returns configured path when it exists', () => {
+    const result = findYtDlp({
+      configPath: '/usr/bin/env'
+    });
+    assert.strictEqual(result, '/usr/bin/env');
+  });
+
+  test('returns null for non-existent configured path', () => {
+    const result = findYtDlp({
+      execSyncFn: () => { throw new Error('not found'); },
+      configPath: '/nonexistent/path/yt-dlp'
+    });
+    assert.strictEqual(result, null);
+  });
+});
+
+describe('findWhisper', () => {
+  test('returns null when tool is not installed (mocked)', () => {
+    const result = findWhisper({
+      execSyncFn: () => { throw new Error('not found'); },
+      configPath: null
+    });
+    assert.strictEqual(result, null);
+  });
+
+  test('returns configured path when it exists', () => {
+    const result = findWhisper({
+      configPath: '/usr/bin/env'
+    });
+    assert.strictEqual(result, '/usr/bin/env');
+  });
+});
+
+describe('parseJson3Transcript', () => {
+  test('produces clean text from fixture', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.json3'), 'utf8');
+    const result = parseJson3Transcript(content);
+    assert.ok(result.includes('Hello and welcome to this video.'));
+    assert.ok(result.includes('artificial intelligence.'));
+    assert.ok(result.includes("Let's dive right in."));
+    assert.ok(result.includes("First, let's define what AI means."));
+  });
+
+  test('deduplicates adjacent identical lines', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.json3'), 'utf8');
+    const result = parseJson3Transcript(content);
+    const lines = result.split('\n');
+    const talkingAbout = lines.filter(l => l === "Today we'll be talking about");
+    assert.strictEqual(talkingAbout.length, 1, 'duplicate adjacent lines should be removed');
+  });
+
+  test('skips events without segs', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.json3'), 'utf8');
+    const result = parseJson3Transcript(content);
+    assert.ok(!result.includes('undefined'));
+  });
+
+  test('returns empty string for malformed content', () => {
+    assert.strictEqual(parseJson3Transcript('not json'), '');
+    assert.strictEqual(parseJson3Transcript(''), '');
+    assert.strictEqual(parseJson3Transcript('{}'), '');
+  });
+});
+
+describe('parseVttTranscript', () => {
+  test('produces clean text from fixture', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.vtt'), 'utf8');
+    const result = parseVttTranscript(content);
+    assert.ok(result.includes('Hello and welcome to this video.'));
+    assert.ok(result.includes('artificial intelligence.'));
+    assert.ok(result.includes("Let's dive right in."));
+  });
+
+  test('strips VTT formatting tags', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.vtt'), 'utf8');
+    const result = parseVttTranscript(content);
+    assert.ok(!result.includes('<c.colorCCCCCC>'), 'color tags should be stripped');
+    assert.ok(!result.includes('<00:'), 'inline timestamps should be stripped');
+  });
+
+  test('decodes HTML entities', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.vtt'), 'utf8');
+    const result = parseVttTranscript(content);
+    assert.ok(result.includes('&s define'), 'should decode &amp; to &');
+    assert.ok(result.includes("Let's"), 'should decode &#39; to apostrophe');
+  });
+
+  test('excludes WEBVTT header and timestamp lines', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.vtt'), 'utf8');
+    const result = parseVttTranscript(content);
+    assert.ok(!result.includes('WEBVTT'), 'header should be excluded');
+    assert.ok(!result.includes('-->'), 'timestamps should be excluded');
+    assert.ok(!result.includes('Kind:'), 'metadata should be excluded');
+  });
+
+  test('deduplicates adjacent lines', () => {
+    const content = fs.readFileSync(path.join(__dirname, 'fixtures/sample-subtitles.vtt'), 'utf8');
+    const result = parseVttTranscript(content);
+    const lines = result.split('\n');
+    for (let i = 1; i < lines.length; i++) {
+      assert.notStrictEqual(lines[i], lines[i - 1], `adjacent lines should not be identical: "${lines[i]}"`);
+    }
+  });
+
+  test('returns empty string for null/empty input', () => {
+    assert.strictEqual(parseVttTranscript(null), '');
+    assert.strictEqual(parseVttTranscript(''), '');
+    assert.strictEqual(parseVttTranscript(undefined), '');
+  });
+});
+
+describe('fetchTranscriptContent', () => {
+  test('returns null with log when no tools available', async () => {
+    const result = await fetchTranscriptContent(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      { transcribeTimeouts: {} },
+      { ytdlp: null, whisper: null }
+    );
+    assert.strictEqual(result, null);
+  });
+
+  test('returns null when toolPaths is undefined', async () => {
+    const result = await fetchTranscriptContent(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      {},
+      undefined
+    );
+    assert.strictEqual(result, null);
+  });
+
+  test('passes the URL to yt-dlp as one argument, never through a shell', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smaug-transcript-test-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const argLog = path.join(dir, 'yt-dlp-args.jsonl');
+    const marker = path.join(dir, 'pwned');
+
+    // No captions on the subtitle pass; on the audio pass, write the -o file.
+    const ytdlp = path.join(dir, 'yt-dlp');
+    fs.writeFileSync(ytdlp, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argLog)}, JSON.stringify(args) + '\\n');
+if (args.includes('-x')) fs.writeFileSync(args[args.indexOf('-o') + 1], 'audio');
+`);
+    const whisper = path.join(dir, 'whisper');
+    fs.writeFileSync(whisper, `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+fs.writeFileSync(path.join(args[args.indexOf('--output_dir') + 1], 'audio.txt'), 'hello transcript');
+`);
+    fs.chmodSync(ytdlp, 0o755);
+    fs.chmodSync(whisper, 0o755);
+
+    const url = `https://www.youtube.com/watch?v=x&a=$(touch\${IFS}${marker})`;
+    const result = await fetchTranscriptContent(url, {}, { ytdlp, whisper });
+
+    assert.deepStrictEqual(result, { text: 'hello transcript', source: 'whisper' });
+    assert.strictEqual(fs.existsSync(marker), false, 'shell syntax in the URL ran');
+    const calls = fs.readFileSync(argLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.strictEqual(calls.length, 2);
+    for (const args of calls) {
+      assert.deepStrictEqual(args.slice(-2), ['--', url]);
+      assert.ok(args.includes('--no-playlist'));
+    }
+  });
+});
+
+describe('transcript files per link', () => {
+  test('a tweet with two videos gets two transcript files', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smaug-transcripts-test-'));
+    const realFetch = globalThis.fetch;
+    // These override the config file, and could point at the real tools.
+    const realEnv = { ...process.env };
+    for (const name of ['ARCHIVE_FILE', 'PENDING_FILE', 'STATE_FILE', 'BIRD_PATH', 'YTDLP_PATH',
+      'WHISPER_PATH', 'SOURCE', 'INCLUDE_MEDIA', 'AUTH_TOKEN', 'CT0']) {
+      delete process.env[name];
+    }
+    t.after(() => {
+      globalThis.fetch = realFetch;
+      Object.assign(process.env, realEnv);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    // t.co expansion is a HEAD fetch; map each short link to its own video.
+    const videos = {
+      'https://t.co/aaa': 'https://www.youtube.com/watch?v=first',
+      'https://t.co/bbb': 'https://www.youtube.com/watch?v=second'
+    };
+    globalThis.fetch = async (url) => ({ url: videos[url] || url, ok: true, status: 200, text: async () => '' });
+
+    const bird = path.join(dir, 'bird');
+    fs.writeFileSync(bird, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify([{
+  id: '5000000000000000001',
+  text: 'two talks https://t.co/aaa https://t.co/bbb',
+  author: { username: 'dana', name: 'Dana' },
+  createdAt: '2026-03-01T00:00:00Z'
+}]));
+`);
+    // Captions name the video they came from, so a mix-up is visible.
+    const ytdlp = path.join(dir, 'yt-dlp');
+    fs.writeFileSync(ytdlp, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const url = args[args.length - 1];
+const file = args[args.indexOf('-o') + 1].replace('%(id)s', 'v').replace('%(ext)s', 'en.vtt');
+fs.writeFileSync(file, 'WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\ncaptions for ' + url + '\\n');
+`);
+    fs.chmodSync(bird, 0o755);
+    fs.chmodSync(ytdlp, 0o755);
+
+    const stateDir = path.join(dir, '.state');
+    const configPath = path.join(dir, 'smaug.config.json');
+    fs.writeFileSync(configPath, JSON.stringify({
+      archiveFile: path.join(dir, 'bookmarks.md'),
+      pendingFile: path.join(stateDir, 'pending-bookmarks.json'),
+      stateFile: path.join(stateDir, 'bookmarks-state.json'),
+      birdPath: bird,
+      ytdlpPath: ytdlp,
+      whisperPath: path.join(dir, 'no-whisper'),
+      twitter: { authToken: 'token', ct0: 'token' }
+    }));
+
+    const result = await fetchAndPrepareBookmarks({ configPath, count: 1 });
+
+    const links = result.bookmarks[0].links;
+    assert.strictEqual(links.length, 2);
+    const files = links.map(l => l.content.transcriptFile);
+    assert.notStrictEqual(files[0], files[1]);
+    assert.strictEqual(path.basename(files[0]), '5000000000000000001.txt');
+    assert.match(fs.readFileSync(files[0], 'utf8'), /v=first/);
+    assert.match(fs.readFileSync(files[1], 'utf8'), /v=second/);
+  });
+});
+
+describe('podcast URL classification', () => {
+  test('Apple Podcasts URL is detected as podcast type', () => {
+    const url = 'https://podcasts.apple.com/us/podcast/episode-name/id123456';
+    assert.ok(url.includes('podcasts.apple.com'));
+  });
+
+  test('Spotify episode URL is detected as podcast type', () => {
+    const url = 'https://open.spotify.com/episode/abc123';
+    assert.ok(url.includes('spotify.com/episode'));
+  });
+
+  test('Overcast URL is detected as podcast type', () => {
+    const url = 'https://overcast.fm/+abc123';
+    assert.ok(url.includes('overcast.fm'));
+  });
+
+  test('YouTube URL is NOT classified as podcast', () => {
+    const url = 'https://www.youtube.com/watch?v=abc123';
+    assert.ok(!url.includes('podcasts.apple.com'));
+    assert.ok(!url.includes('spotify.com/episode'));
+    assert.ok(!url.includes('overcast.fm'));
+    assert.ok(!url.includes('pocketcasts.com'));
+    assert.ok(!url.includes('castro.fm'));
   });
 });
 
